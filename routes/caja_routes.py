@@ -1,7 +1,8 @@
 from flask import Blueprint, request, jsonify
 from extensions import db
-from models import Pago, EstructuraPago, Alumno
+from models import Pago, EstructuraPago, Alumno, AbonoPago
 from datetime import datetime
+from decimal import Decimal  # 🔥 IMPORTANTE PARA LA PRECISIÓN FINANCIERA
 from helpers import registrar_accion, obtener_id_admin
 # 🛡️ IMPORTAMOS EL ESCUDO DE SEGURIDAD
 from flask_jwt_extended import verify_jwt_in_request, get_jwt
@@ -258,8 +259,6 @@ def obtener_alumnos_caja():
         return jsonify(resultado), 200
     except Exception as e:
         print("🔴 ERROR EN CAJA ALUMNOS:", str(e))
-        import traceback
-        traceback.print_exc()
         return jsonify({"error": str(e)}), 500
     
 # ==========================================
@@ -296,6 +295,14 @@ def historial_pagos(matricula):
             monto_total = float(e.monto) if e.monto is not None else 0.0
             monto_abonado = float(getattr(p, 'monto_abonado', 0.0) or 0.0)
 
+            # 🔥 OBTENEMOS EL HISTORIAL DE ABONOS DE ESTE PAGO
+            abonos_db = AbonoPago.query.filter_by(id_pago=p.id_pago).order_by(AbonoPago.fecha_abono.asc()).all()
+            lista_abonos = [{
+                "fecha": a.fecha_abono.strftime("%Y-%m-%d"),
+                "folio": a.folio,
+                "monto": float(a.monto_abono)
+            } for a in abonos_db]
+
             resultado.append({
                 "id": p.id_pago, 
                 "concepto": e.concepto, 
@@ -306,11 +313,15 @@ def historial_pagos(matricula):
                 "categoria": categoria_str.split('.')[-1], 
                 "pagado": estado_str.split('.')[-1] == 'PAGADO',
                 "es_parcial": estado_str.split('.')[-1] == 'PARCIAL',
+                "estado": estado_str.split('.')[-1],
                 "fecha_pago": fecha_formateada, 
                 "fecha_raw": fecha_raw, 
                 "folio": p.folio,
+                "abonos": lista_abonos, # ✅ Pasamos la lista de abonos a Angular
                 "mes": getattr(e, 'mes', None),
-                "anio": getattr(e, 'anio', None)
+                "anio": getattr(e, 'anio', None),
+                "oportunidad": getattr(e, 'oportunidad', None)  # ← esto
+
             })
         return jsonify(resultado), 200
     except Exception as err:
@@ -335,6 +346,11 @@ def revertir_pago(id_pago):
         pago = Pago.query.get(id_pago)
         if not pago: return jsonify({"error": "Pago no encontrado"}), 404
 
+        # 🔥 ELIMINAR LOS ABONOS EN CASCADA
+        abonos = AbonoPago.query.filter_by(id_pago=id_pago).all()
+        for abono in abonos:
+            db.session.delete(abono)
+
         if hasattr(pago, 'estatus_pago'): pago.estatus_pago = 'PENDIENTE'
         else: pago.estado = 'PENDIENTE'
         
@@ -355,7 +371,7 @@ def revertir_pago(id_pago):
             descripcion=f"Canceló el cobro de '{estructura.concepto}' (${monto_borrado}). Folio borrado: {folio_borrado}"
         )
 
-        return jsonify({"message": "Pago cancelado exitosamente"}), 200
+        return jsonify({"message": "Pago cancelado exitosamente y abonos revertidos"}), 200
     except Exception as e:
         db.session.rollback()
         return jsonify({"error": str(e)}), 500
@@ -377,59 +393,60 @@ def registrar_cobro_oficial():
 
     data = request.get_json()
     id_pago = data.get("id_pago")
-    fecha_ingresada = data.get("fecha")
+    fecha_str = data.get("fecha")
     folio_ingresado = str(data.get("folio", "")).strip()
-    
-    monto_recibido = float(data.get("monto_recibido", 0))
 
-    if not folio_ingresado:
-        return jsonify({"error": "El folio es obligatorio"}), 400
+    if not fecha_str or not folio_ingresado:
+        return jsonify({"error": "La fecha y el folio son obligatorios"}), 400
+
+    # 🔥 PARSEO EXACTO PARA EVITAR ERRORES DE PYTHON A MYSQL
+    fecha_ingresada = datetime.strptime(fecha_str, '%Y-%m-%d').date()
+    monto_recibido = Decimal(str(data.get("monto_recibido", 0)))
+
+    if monto_recibido <= 0:
+        return jsonify({"error": "El monto debe ser mayor a 0"}), 400
 
     try:
         pago = Pago.query.get(id_pago)
         if not pago: return jsonify({"error": "Recibo no encontrado"}), 404
         
-        # 🔎 BÚSQUEDA INTELIGENTE DE FOLIOS DUPLICADOS
-        # Buscamos si el folio ingresado ya existe en algún otro recibo (usando .contains),
-        # PERO filtramos para que solo bloquee si el recibo pertenece a un alumno diferente.
-        folio_en_otro_alumno = Pago.query.filter(
-            Pago.folio.contains(folio_ingresado),
-            Pago.id_alumno != pago.id_alumno
+        # Validación inteligente en la tabla AbonoPago
+        # DESPUÉS ✅
+        folio_existente = AbonoPago.query.join(Pago).filter(
+            AbonoPago.folio == folio_ingresado,
+            Pago.id_alumno != pago.id_alumno  # Solo bloquea si es OTRO alumno
         ).first()
-
-        if folio_en_otro_alumno:
-            return jsonify({
-                "error": f"El folio '{folio_ingresado}' ya está registrado a nombre de otro estudiante."
-            }), 400
-        
-        # ----------------------------------------------------
-        # Si pasó la validación, seguimos con la lógica original
-        # ----------------------------------------------------
+        if folio_existente:
+            return jsonify({"error": f"El folio '{folio_ingresado}' ya está registrado para otro alumno."}), 400
         
         estructura = EstructuraPago.query.get(pago.id_estructura)
-        costo_total = float(estructura.monto)
+        costo_total = Decimal(str(estructura.monto))
         
-        abonado_historico = float(getattr(pago, 'monto_abonado', 0.0) or 0.0)
-        nuevo_acumulado = abonado_historico + monto_recibido
+        # Sumamos con precisión utilizando Decimal
+        total_acumulado_db = db.session.query(db.func.sum(AbonoPago.monto_abono)).filter_by(id_pago=id_pago).scalar() or Decimal('0.00')
+        nuevo_acumulado = total_acumulado_db + monto_recibido
         
-        if nuevo_acumulado >= costo_total:
-            estado_nuevo = 'PAGADO'
-            if hasattr(pago, 'monto_abonado'): pago.monto_abonado = costo_total
-        else:
-            estado_nuevo = 'PARCIAL'
-            if hasattr(pago, 'monto_abonado'): pago.monto_abonado = nuevo_acumulado
+        if nuevo_acumulado > costo_total:
+             return jsonify({"error": f"El monto excede el total. Restante válido: ${costo_total - total_acumulado_db:.2f}"}), 400
 
+        # ✅ 1. Registramos el abono detallado
+        nuevo_abono = AbonoPago(
+            id_pago=pago.id_pago,
+            monto_abono=monto_recibido,
+            fecha_abono=fecha_ingresada,
+            folio=folio_ingresado
+        )
+        db.session.add(nuevo_abono)
+
+        # ✅ 2. Actualizamos el registro padre
+        estado_nuevo = 'PAGADO' if nuevo_acumulado >= costo_total else 'PARCIAL'
+
+        if hasattr(pago, 'monto_abonado'): pago.monto_abonado = float(nuevo_acumulado)
         if hasattr(pago, 'estatus_pago'): pago.estatus_pago = estado_nuevo
         else: pago.estado = estado_nuevo
             
         pago.fecha_pago = fecha_ingresada 
-        
-        etiqueta_nuevo_folio = f"{folio_ingresado}(${monto_recibido:g})"
-
-        if pago.folio and pago.folio.strip() != "":
-            pago.folio = f"{pago.folio} y {etiqueta_nuevo_folio}"
-        else:
-            pago.folio = etiqueta_nuevo_folio
+        pago.folio = folio_ingresado 
         
         db.session.commit()
 
@@ -467,15 +484,21 @@ def crear_pago_manual():
         tipo_recibido = data.get('categoria') or data.get('tipo')
         if not tipo_recibido: return jsonify({"error": "Falta el tipo de cobro"}), 400
 
+        # 🔥 SOLUCIÓN: Desvincular cargos individuales de la generación global
+        # Si es un EEE o EXT, asignamos None a la generación para que no se herede a alumnos nuevos.
+        gen_id = None if tipo_recibido in ['EEE', 'EXT'] else alumno.id_generacion
+
         ahora = datetime.now()
         nueva_estructura = EstructuraPago(
-            id_generacion=alumno.id_generacion,
+            id_generacion=gen_id, # <--- Se asigna la variable dinámica
             tipo=tipo_recibido,
             semestre=data.get('semestre', 1),
             concepto=data['concepto'].upper(),
             monto=data['monto'],
             mes=data.get('mes', ahora.month), 
-            anio=data.get('anio', ahora.year) 
+            anio=data.get('anio', ahora.year),
+            oportunidad=data.get('oportunidad', '1ra Oportunidad')  # ← esto
+ 
         )
         db.session.add(nueva_estructura)
         db.session.flush()
@@ -528,9 +551,16 @@ def editar_pago(id_pago):
             estructura.monto = data.get("monto", estructura.monto)
             
         estado_pago = str(getattr(pago, 'estado', getattr(pago, 'estatus_pago', ''))).upper()
+        
         if estado_pago in ['PAGADO', 'PARCIAL']:
             if "fecha" in data: pago.fecha_pago = data["fecha"]
             if "folio" in data: pago.folio = data["folio"]
+            
+            # 🔥 SINCRONIZACIÓN AL EDITAR: Actualizamos el último abono registrado
+            ultimo_abono = AbonoPago.query.filter_by(id_pago=id_pago).order_by(AbonoPago.id_abono.desc()).first()
+            if ultimo_abono:
+                if "fecha" in data: ultimo_abono.fecha_abono = datetime.strptime(data["fecha"], "%Y-%m-%d").date()
+                if "folio" in data: ultimo_abono.folio = data["folio"]
             
         db.session.commit()
 
@@ -574,6 +604,42 @@ def eliminar_pago(id_pago):
         )
 
         return jsonify({"message": "Cobro eliminado correctamente"}), 200
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({"error": str(e)}), 500
+
+# ==========================================
+# 🎁 API: EXTENTAR
+# ==========================================
+# 🔥 CORRECCIÓN AQUÍ: Se agregó /caja a la ruta
+@caja_bp.route("/caja/exentar/<int:id_pago>", methods=["PUT", "OPTIONS"])
+def exentar_pago(id_pago):
+    if request.method == "OPTIONS": return jsonify({}), 200
+    
+    try:
+        verify_jwt_in_request()
+    except Exception:
+        return jsonify({"error": "Sesión inválida o token ausente"}), 401
+        
+    operador = get_jwt()
+    if operador.get('rol') not in ['ADMIN', 'SISTEMAS']: 
+        return jsonify({"error": "No tienes permisos para aplicar becas"}), 403
+
+    try:
+        pago = Pago.query.get(id_pago)
+        if not pago:
+            return jsonify({"error": "Pago no encontrado"}), 404
+            
+        pago.estado = 'EXENTO'
+        db.session.commit()
+        
+        registrar_accion(
+            id_usuario=obtener_id_admin(),
+            accion="APLICAR_BECA",
+            descripcion=f"Exentó el pago ID {id_pago} (Beca aplicada)"
+        )
+        
+        return jsonify({"message": "El cobro ha sido cubierto por beca/exención."}), 200
     except Exception as e:
         db.session.rollback()
         return jsonify({"error": str(e)}), 500
