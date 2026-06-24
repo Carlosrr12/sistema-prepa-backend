@@ -546,9 +546,17 @@ def editar_pago(id_pago):
         estructura = EstructuraPago.query.get(pago.id_estructura)
         concepto_anterior = estructura.concepto if estructura else "Desconocido"
         
+        
         if estructura:
             estructura.concepto = data.get("concepto", estructura.concepto).upper()
             estructura.monto = data.get("monto", estructura.monto)
+            # 🔥 CORRECCIÓN: Actualizar oportunidad, mes y año
+            if "oportunidad" in data:
+                estructura.oportunidad = data["oportunidad"]
+            if "mes" in data:
+                estructura.mes = data["mes"]
+            if "anio" in data:
+                estructura.anio = data["anio"]
             
         estado_pago = str(getattr(pago, 'estado', getattr(pago, 'estatus_pago', ''))).upper()
         

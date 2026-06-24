@@ -13,7 +13,6 @@ from models.alumno import Alumno
 from models.estructura_pago import EstructuraPago
 from models.grupo import Grupo 
 from models.abonos_pago import AbonoPago
- 
 
 from helpers import registrar_accion, obtener_id_admin
 import subprocess
@@ -123,7 +122,7 @@ def crear_encabezado_logo(elementos, titulo_reporte, estilos):
     elementos.append(Spacer(1, 15))
 
 # --- 3. MOTOR PDF DEUDORES ---
-def generar_pdf_deudores_pro(data_agrupada, titulo_str, nombre_archivo, mensaje_vacio="No hay registros."):
+def generar_pdf_deudores_pro(data_agrupada, titulo_str, nombre_archivo, mensaje_vacio="No hay registros.", descargar=True, es_individual=False):
     buffer = io.BytesIO()
     doc = SimpleDocTemplate(buffer, pagesize=letter, title=titulo_str,
                             rightMargin=40, leftMargin=40, topMargin=40, bottomMargin=40)
@@ -143,10 +142,9 @@ def generar_pdf_deudores_pro(data_agrupada, titulo_str, nombre_archivo, mensaje_
         estilo_nombre.leftIndent = 0
 
         for alu in data_agrupada:
-            bloque = []
             nombre_str = f"<font color='#0f172a'><b>{alu['Alumno']}</b></font> — <font color='#b91c1c'><b>{alu['Matrícula']}</b></font>"
-            bloque.append(Paragraph(nombre_str, estilo_nombre))
-            bloque.append(Spacer(1, 5))
+            p_nombre = Paragraph(nombre_str, estilo_nombre)
+            espacio = Spacer(1, 5)
             
             tabla_data = [["Concepto", "Monto Restante"]] 
             for c in alu["Conceptos"]:
@@ -154,7 +152,8 @@ def generar_pdf_deudores_pro(data_agrupada, titulo_str, nombre_archivo, mensaje_
             tabla_data.append(["TOTAL ADEUDO", "${:,.2f}".format(alu['Total'])])
             total_general += alu["Total"]
             
-            t = Table(tabla_data, colWidths=[460, 70], hAlign='LEFT')
+            # 🔥 Agregado repeatRows=1 por si la tabla se divide en dos hojas
+            t = Table(tabla_data, colWidths=[460, 70], hAlign='LEFT', repeatRows=1)
             t.setStyle(TableStyle([
                 ('BACKGROUND', (0,0), (-1,0), colors.HexColor("#b91c1c")), 
                 ('TEXTCOLOR', (0,0), (-1,0), colors.whitesmoke),
@@ -164,9 +163,20 @@ def generar_pdf_deudores_pro(data_agrupada, titulo_str, nombre_archivo, mensaje_
                 ('BACKGROUND', (0,-1), (-1,-1), colors.whitesmoke),
                 ('TEXTCOLOR', (0,-1), (-1,-1), colors.HexColor("#b91c1c")),
             ]))
-            bloque.append(t)
-            bloque.append(Spacer(1, 15))
-            elementos.append(KeepTogether(bloque))
+            
+            # 🔥 Aquí controlamos si usamos KeepTogether o lo dejamos fluir
+            if es_individual:
+                elementos.append(p_nombre)
+                elementos.append(espacio)
+                elementos.append(t)
+                elementos.append(Spacer(1, 15))
+            else:
+                bloque = []
+                bloque.append(p_nombre)
+                bloque.append(espacio)
+                bloque.append(t)
+                bloque.append(Spacer(1, 15))
+                elementos.append(KeepTogether(bloque))
             
         elementos.append(Spacer(1, 20))
         estilo_total = estilos['Normal']
@@ -175,7 +185,9 @@ def generar_pdf_deudores_pro(data_agrupada, titulo_str, nombre_archivo, mensaje_
     
     doc.build(elementos, onFirstPage=pie_de_pagina, onLaterPages=pie_de_pagina)
     buffer.seek(0)
-    return send_file(buffer, mimetype='application/pdf', as_attachment=True, download_name=nombre_archivo)
+    
+    # 🔥 AQUÍ APLICAMOS LA VARIABLE: as_attachment=descargar
+    return send_file(buffer, mimetype='application/pdf', as_attachment=descargar, download_name=nombre_archivo)
 
 # --- 4. MOTOR PDF GENÉRICO CON TOTALIZADOR ---
 def generar_pdf_generico_pro(titulo_str, data, color_tema, nombre_archivo, total_suma=None, titulo_total="TOTAL", mensaje_vacio="No se encontraron registros."):
@@ -267,7 +279,6 @@ def dashboard_ingresos():
         return jsonify({"error": "Acceso denegado"}), 403
 
     try:
-        # 🔥 FIX 1: Formateamos como texto exacto ("YYYY-MM-DD") y usamos "between" con horas
         hoy_str = hoy_mx().strftime("%Y-%m-%d")
         inicio_hoy = f"{hoy_str} 00:00:00"
         fin_hoy = f"{hoy_str} 23:59:59"
@@ -301,7 +312,6 @@ def corte_caja():
     try:
         formato = request.args.get('formato', 'pdf')
         
-        # 🔥 FIX 2: Búsqueda estricta por horas para el corte
         hoy_str = hoy_mx().strftime("%Y-%m-%d")
         inicio_hoy = f"{hoy_str} 00:00:00"
         fin_hoy = f"{hoy_str} 23:59:59"
@@ -357,7 +367,6 @@ def reporte_ingresos():
         try: registrar_accion(operador.get('id'), "DESCARGA_INGRESOS", f"Descargó histórico de ingresos ({inicio} a {fin}) en formato {formato.upper()}")
         except: pass
 
-        # 🔥 FIX 3: Histórico de ingresos seguro
         inicio_completo = f"{inicio} 00:00:00"
         fin_completo = f"{fin} 23:59:59"
 
@@ -444,6 +453,7 @@ def reporte_deudores():
             excel_data = [{"Matrícula": x["Matrícula"], "Alumno": x["Alumno"], "Adeudo": x["Total"]} for x in data] if data else []
             return generar_excel(excel_data, "Deudores", "Deudores.xlsx", mensaje_vacio)
         
+        # Dejamos que use el valor por defecto es_individual=False
         return generar_pdf_deudores_pro(data, titulo, "Deudores.pdf", mensaje_vacio)
     except Exception as e: return jsonify({"error": str(e)}), 500
 
@@ -537,4 +547,77 @@ def respaldo_db():
         return send_file(buffer, as_attachment=True, download_name=nombre_archivo, mimetype='application/sql')
 
     except Exception as e: 
+        return jsonify({"error": str(e)}), 500
+    
+@reportes_bp.route("/reportes/adeudo/<matricula>", methods=["GET", "OPTIONS"])
+def reporte_adeudo_individual(matricula):
+    if request.method == "OPTIONS": return jsonify({}), 200
+
+    # Permitir token por cabecera (Angular HTTP) o por URL (window.open)
+    try: verify_jwt_in_request(locations=["headers", "query_string"])
+    except Exception: return jsonify({"error": "Sesión inválida o token ausente"}), 401
+
+    operador = get_jwt()
+    if operador.get('rol') not in ['SISTEMAS', 'ADMIN', 'LECTURA']:
+        return jsonify({"error": "Acceso denegado"}), 403
+
+    try:
+        # 1. Buscar al alumno exacto
+        alumno = Alumno.query.filter_by(matricula=matricula).first()
+        if not alumno:
+            return jsonify({"error": "Alumno no encontrado"}), 404
+
+        hoy = hoy_mx()
+        f_limite = alumno.fecha_baja if (alumno.estatus == 'BAJA' and alumno.fecha_baja) else hoy
+
+        # 2. Buscar sus pagos pendientes o parciales
+        pagos = db.session.query(Pago, EstructuraPago)\
+            .join(EstructuraPago)\
+            .filter(Pago.id_alumno == alumno.id_alumno, Pago.estado.in_(['PENDIENTE', 'PARCIAL']))\
+            .all()
+
+        conceptos_adeudados = []
+        total_deuda = 0.0
+
+        for p, e in pagos:
+            # Misma lógica estricta de vencimiento que ya usas
+            if (e.semestre or 1) <= (alumno.semestre_actual or 1):
+                vencido = False
+                if e.anio and e.mes:
+                    if e.anio < f_limite.year or (e.anio == f_limite.year and e.mes <= f_limite.month): 
+                        vencido = True
+                else: 
+                    vencido = (alumno.estatus != 'BAJA')
+                
+                if vencido:
+                    deuda = float(e.monto) - float(p.monto_abonado or 0)
+                    if deuda > 0:
+                        conceptos_adeudados.append({"concepto": e.concepto, "monto": deuda})
+                        total_deuda += deuda
+
+        # 3. Formatear para tu motor "generar_pdf_deudores_pro"
+        data_agrupada = []
+        if total_deuda > 0:
+            nombre_str = f"{alumno.apellido} {alumno.nombre}".upper()
+            if alumno.estatus == 'BAJA': nombre_str += " [BAJA]"
+            
+            data_agrupada.append({
+                "Matrícula": alumno.matricula,
+                "Alumno": nombre_str,
+                "Conceptos": conceptos_adeudados,
+                "Total": total_deuda
+            })
+
+        try: registrar_accion(operador.get('id'), "DESCARGA_AVISO_ADEUDO", f"Descargó aviso de adeudo individual del alumno {matricula}")
+        except: pass
+
+        titulo = "AVISO DE PAGO VENCIDO"
+        nombre_archivo = f"Aviso_Adeudo_{matricula}.pdf"
+        mensaje_vacio = f"El alumno con matrícula {matricula} no tiene adeudos vencidos."
+
+        # 🔥 MODIFICADO: Se añade es_individual=True para que las tablas grandes fluyan bien
+        return generar_pdf_deudores_pro(data_agrupada, titulo, nombre_archivo, mensaje_vacio, descargar=False, es_individual=True)
+
+    except Exception as e: 
+        print("ERROR AVISO ADEUDO:", str(e))
         return jsonify({"error": str(e)}), 500
